@@ -143,6 +143,91 @@ class TestCollector(Base):
         )
 
 
+class TestLaneScheduling(Base):
+    """The optimized ingest path: per-path lanes behind the single writer."""
+
+    def test_fast_path_commits_while_slow_path_waits(self):
+        """快慢两路交错: B 的短延时读数不必排在 A 的长延时后面。"""
+        self.d.configure(10, 3, {"collector_a": 2000, "collector_b": 150})
+        ra = self.a.push_reading(21.0)          # A: due in 2s
+        time.sleep(0.05)
+        rb1 = self.b.push_reading(22.0)         # B: due in 150ms
+        rb2 = self.b.push_reading(23.0)
+        # B 的两笔在 1s 内落库 —— 若仍共用串行队列, 它们要等 A 的 2s。
+        self.assertTrue(self.wait_for(
+            lambda: self.worker.status_of(rb1["id"]) == drill.COMMITTED,
+            timeout=1.0))
+        self.assertTrue(self.wait_for(
+            lambda: self.worker.status_of(rb2["id"]) == drill.COMMITTED,
+            timeout=1.0))
+        # 此刻 A 的读数仍在等自己的延时, 未被跳过。
+        self.assertEqual(self.worker.status_of(ra["id"]), drill.PENDING)
+        # A 到期后正常落库, 且提交顺序是 B 在前 A 在后。
+        self.assertTrue(self.wait_for(
+            lambda: self.worker.status_of(ra["id"]) == drill.COMMITTED,
+            timeout=3.0))
+        order = [r["reading_id"] for r in self.worker.committed_rows()]
+        self.assertLess(order.index(rb1["id"]), order.index(ra["id"]))
+        self.assertLess(order.index(rb2["id"]), order.index(ra["id"]))
+
+    def test_same_path_commits_in_acceptance_order(self):
+        """同一路未取消的读数按受理顺序落库。"""
+        self.d.configure(10, 3, {"collector_a": 200, "collector_b": 200})
+        ids = [self.a.push_reading(20.0 + i)["id"] for i in range(3)]
+        self.assertTrue(self.wait_for(
+            lambda: all(self.worker.status_of(r) == drill.COMMITTED
+                        for r in ids),
+            timeout=4))
+        order = [r["reading_id"] for r in self.worker.committed_rows()
+                 if r["collector"] == "collector_a"]
+        self.assertEqual(order, ids)
+
+    def test_cancelled_reading_stops_blocking_its_path(self):
+        """取消成功后: 迟到写入不落库, 也不再阻挡本路后续写入。"""
+        self.d.configure(10, 3, {"collector_a": 1500, "collector_b": 150})
+        r1 = self.a.push_reading(21.0)          # due at ~+1.5s
+        time.sleep(0.05)
+        r2 = self.a.push_reading(22.0)          # due at ~+1.55s
+        self.assertTrue(self.worker.cancel(r1["id"]))
+        t_cancel = time.time()
+        self.assertTrue(self.wait_for(
+            lambda: self.worker.status_of(r2["id"]) == drill.COMMITTED,
+            timeout=3))
+        elapsed = time.time() - t_cancel
+        # r2 只等自己的延时(~1.5s), 没有排在 r1 的剩余延时之后再等一轮
+        # (旧实现要到 ~3s 才落库)。
+        self.assertLess(elapsed, 2.2)
+        # 但取消也没有让 r2 提前: 它仍经过了本路设定的完整延时。
+        self.assertGreater(elapsed, 1.2)
+        # 迟到的 r1 写入没有落库, 且留在补传清单。
+        self.assertEqual(self.worker.status_of(r1["id"]), drill.CANCELLED)
+        rows = [r["reading_id"] for r in self.worker.committed_rows()]
+        self.assertNotIn(r1["id"], rows)
+        self.assertIn(r2["id"], rows)
+        info = self.a.to_dict()
+        self.assertIn(r1["id"], info["needs_resend"])
+        self.assertIn(r1["id"], info["cancelled"])
+        self.assertNotIn(r1["id"], info["committed"])
+
+    def test_drain_waits_for_delayed_commit_then_close(self):
+        """停收后排空会等到延时结束的提交, 之后按原条件关库。"""
+        self.d.configure(12, 3, {"collector_a": 1200, "collector_b": 150})
+        self.d.trigger_alarm()
+        self.wait_for(lambda: len(self.a.history) >= 1)
+        r = self.a.push_reading(55.0)           # 停收前最后一刻受理
+        self.d.stop_collector("collector_a")
+        self.d.stop_collector("collector_b")
+        self.assertTrue(self.wait_for(lambda: self.d.both_stopped, timeout=15))
+        # 排空确实等到了这笔 1.2s 延时的提交。
+        self.assertGreaterEqual(
+            self.a.drain_confirmed_at - self.a.stopped_at, 1.0)
+        self.assertEqual(self.worker.status_of(r["id"]), drill.COMMITTED)
+        for c in (self.a, self.b):
+            self.assertEqual(c.uncommitted_ids(), [])
+        snap = self.d.close_or_fail()
+        self.assertEqual(snap["state"], drill.CLOSED)
+
+
 class TestDrillShutdown(Base):
     def test_successful_close(self):
         self.d.trigger_alarm()

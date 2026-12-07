@@ -4,8 +4,8 @@ Three moving parts, deliberately separated so the invariants are easy to
 reason about:
 
 * ``IngestWorker`` - the single process that writes to SQLite.  It owns one
-  queue, one writer thread, the per-path write delay and the cancellation
-  ledger.  Nothing else ever touches the database.
+  lane per acquisition path, one writer thread, the per-path write delay
+  and the cancellation ledger.  Nothing else ever touches the database.
 * ``Collector`` - one per measurement path.  A collector creates readings,
   can be stopped independently, and reports exactly which readings were
   committed and which still need re-transmission.
@@ -19,31 +19,38 @@ Invariants enforced here (and covered by tests):
    - ``needs_resend``: accepted, interrupted or cancelled before COMMIT
      (never in SQLite).  Cancelled ids appear here and in ``cancelled``.
    The two lists never overlap.
-2. A cancelled write that still executes later is rejected at the last
-   moment inside the writer, after the simulated write delay and next to
-   ``COMMIT``.  A cancel that arrives after the rows were committed cannot
-   change history: ``cancel()`` reports False and the reading stays listed
-   as committed.
-3. Closing the database requires: both collectors stopped *and* draining
-   finished *and* the in-flight write confirmed committed/cancelled *and*
-   at least ``close_reserve_s`` seconds left before the deadline.  A close
-   attempted sooner is refused while time remains; if the deadline arrives
-   with the database still open, the drill is reported as 停机失败.
+2. Each accepted reading waits out its own path's simulated write delay
+   (``due_at = accepted_at + delay``) before it may commit, and every
+   commit is issued by the same single writer thread.  Lanes are
+   independent: a path with a long delay never holds back another path's
+   readings, and within one lane non-cancelled readings commit in
+   acceptance order.
+3. A cancelled write is dropped from its lane at once, so it neither
+   lands in SQLite when its (late) write would have finished nor blocks
+   the readings accepted after it on the same path.  A cancel that
+   arrives after the rows were committed cannot change history:
+   ``cancel()`` reports False and the reading stays listed as committed.
+4. Closing the database requires: both collectors stopped *and* draining
+   finished *and* every accepted reading confirmed committed/cancelled
+   *and* at least ``close_reserve_s`` seconds left before the deadline.
+   A close attempted sooner is refused while time remains; if the
+   deadline arrives with the database still open, the drill is reported
+   as 停机失败.
 """
 
 from __future__ import annotations
 
+import collections
 import itertools
 import os
-import queue
 import sqlite3
 import threading
 import time
-from typing import Dict, List, Optional, Tuple
+from typing import Deque, Dict, List, Optional, Tuple
 
 # Reading lifecycle states
-PENDING = "pending"        # queued, no writer claimed it yet
-RUNNING = "running"        # writer claimed it, delay elapsed / transaction pending
+PENDING = "pending"        # accepted, waiting out its path delay in the lane
+RUNNING = "running"        # delay elapsed, commit in progress on the writer
 COMMITTED = "committed"
 CANCELLED = "cancelled"
 REJECTED = "rejected"      # refused because the collector was stopped
@@ -97,12 +104,28 @@ def _public(rec: dict) -> dict:
 
 
 class IngestWorker:
-    """Single writer process for the SQLite database."""
+    """Single writer process for the SQLite database.
+
+    Scheduling model: every acquisition path owns a lane (an ordered
+    deque).  ``submit`` appends the reading to its lane stamped with
+    ``due_at = now + path_delay`` - the simulated write latency that each
+    reading must still wait out.  The single writer thread always commits
+    the earliest-due lane head, so a slow path's long delay never holds
+    back another path's readings, while one lane's non-cancelled readings
+    keep their acceptance order.  ``cancel`` removes the reading from its
+    lane immediately: the late write never lands and stops blocking the
+    readings queued behind it on the same path.  Only the writer thread
+    ever executes INSERT/COMMIT, so SQLite still sees exactly one writer.
+    """
 
     def __init__(self, db_path: str):
         self.db_path = db_path
-        self._queue: "queue.Queue" = queue.Queue()
         self._lock = threading.RLock()
+        self._cv = threading.Condition(self._lock)
+        # Per-path ordered lanes of {"id", "collector", "due_at"}.
+        self._lanes: Dict[str, Deque[dict]] = {}
+        self._flush_waiters: List[threading.Event] = []
+        self._stop = False
         self._cancelled: set[str] = set()
         self._readings: Dict[str, dict] = {}
         self._delays: Dict[str, int] = {}
@@ -143,10 +166,6 @@ class IngestWorker:
         with self._lock:
             self._delays = {k: int(v) for k, v in delays.items()}
 
-    def delay_for(self, collector_name: str) -> float:
-        with self._lock:
-            return self._delays.get(collector_name, 0) / 1000.0
-
     # -- API used by Collector -------------------------------------------
     def register(self, reading_id: str, collector_name: str, value: float) -> None:
         with self._lock:
@@ -174,9 +193,11 @@ class IngestWorker:
         """Cancel an accepted-but-uncommitted reading.
 
         Returns True only when the cancellation actually prevented a
-        commit (the reading was PENDING or RUNNING).
+        commit (the reading was PENDING or RUNNING).  A successful cancel
+        also evicts the reading from its lane at once, so it no longer
+        blocks the readings accepted after it on the same path.
         """
-        with self._lock:
+        with self._cv:
             r = self._readings.get(reading_id)
             if r is None:
                 return False
@@ -185,18 +206,47 @@ class IngestWorker:
             self._cancelled.add(reading_id)
             r["status"] = CANCELLED
             r["cancelled_at"] = _now()
+            lane = self._lanes.get(r["collector"])
+            if lane:
+                for i, entry in enumerate(lane):
+                    if entry["id"] == reading_id:
+                        del lane[i]
+                        break
+            self._cv.notify_all()
             return True
 
     def submit(self, batch: List[dict]) -> None:
-        """Hand a batch to the writer thread.  Each item: id."""
-        self._queue.put(list(batch))
+        """Hand a batch to the writer.  Each item: id (+collector).
+
+        The reading joins the tail of its path's lane and becomes
+        eligible to commit once its own path delay has elapsed.
+        """
+        with self._cv:
+            if self._closed or self._stop:
+                return
+            for item in batch:
+                rid = item["id"]
+                rec = self._readings.get(rid)
+                if rec is None or rec["status"] != PENDING:
+                    continue
+                if rid in self._cancelled:
+                    continue
+                collector = rec["collector"]
+                delay = self._delays.get(collector, 0) / 1000.0
+                self._lanes.setdefault(collector, collections.deque()).append(
+                    {"id": rid, "collector": collector, "due_at": _now() + delay}
+                )
+            self._cv.notify_all()
 
     def flush(self, timeout: float = 8.0) -> None:
-        """Block until every already-submitted batch has been dealt with."""
-        if self._closed:
-            return
-        done = threading.Event()
-        self._queue.put({"__flush__": done})
+        """Block until every already-submitted reading has been dealt with."""
+        with self._cv:
+            if self._closed:
+                return
+            done = threading.Event()
+            self._flush_waiters.append(done)
+            # Lanes may already be empty; check before waiting.
+            self._signal_flushes_locked()
         done.wait(timeout)
 
     def snapshot(self) -> List[dict]:
@@ -226,99 +276,119 @@ class IngestWorker:
     def close(self) -> None:
         """Stop the writer and close the SQLite connection.  Idempotent.
 
-        ``_closed`` is set only after the queue is drained and the writer
-        thread has exited, so any batch still being executed at call time
-        is allowed to finish (respecting its last-moment cancel check).
+        Waits (bounded) for the lanes to drain first, so any reading
+        still waiting out its delay at call time is allowed to finish
+        (respecting a cancel that lands meanwhile).  Whatever remains
+        unsettled after that stays non-committed and needs re-transmission.
         """
-        with self._lock:
+        with self._cv:
             if self._closed:
                 return
-        done = threading.Event()
-        self._queue.put({"__flush__": done})
-        done.wait(8.0)
-        self._queue.put(None)
+        self.flush()
+        with self._cv:
+            self._stop = True
+            self._cv.notify_all()
         self._thread.join(timeout=5)
-        with self._lock:
+        with self._cv:
             self._closed = True
             if self._conn is not None:
                 self._conn.commit()
                 self._conn.close()
                 self._conn = None
+            # Release anyone still waiting on a flush.
+            waiters, self._flush_waiters = self._flush_waiters, []
+        for ev in waiters:
+            ev.set()
 
     # -- writer -----------------------------------------------------------
+    def _signal_flushes_locked(self) -> None:
+        """Release flush waiters once no lane holds any reading."""
+        if not self._flush_waiters:
+            return
+        if any(self._lanes.values()):
+            return
+        waiters, self._flush_waiters = self._flush_waiters, []
+        for ev in waiters:
+            ev.set()
+
+    def _earliest_due_locked(self) -> Optional[dict]:
+        """Earliest-due lane head, dropping entries that may not commit.
+
+        Cancelled or otherwise non-pending heads are removed here as a
+        backstop (``cancel`` already evicts them), so a dead entry can
+        never jam its lane.
+        """
+        best = None
+        for lane in self._lanes.values():
+            while lane:
+                head = lane[0]
+                rid = head["id"]
+                rec = self._readings.get(rid)
+                if rec is None or rec["status"] != PENDING or rid in self._cancelled:
+                    lane.popleft()
+                    continue
+                break
+            if lane and (best is None or lane[0]["due_at"] < best["due_at"]):
+                best = lane[0]
+        return best
+
     def _run(self) -> None:
         while True:
-            item = self._queue.get()
-            if item is None:
-                self._queue.task_done()
-                return
-            if isinstance(item, dict) and "__flush__" in item:
-                item["__flush__"].set()
-                self._queue.task_done()
-                continue
-            try:
-                self._commit_batch(item)
-            except Exception as exc:  # a failed batch stays non-committed
-                print(f"[writer] batch failed: {exc!r}", flush=True)
-                self._fail_running(item)
-            finally:
-                self._queue.task_done()
-
-    def _fail_running(self, batch) -> None:
-        """A batch that errored must not leave readings looking in flight."""
-        with self._lock:
-            for entry in batch:
-                rec = self._readings.get(entry["id"]) if isinstance(entry, dict) else None
-                if rec and rec["status"] == RUNNING:
-                    rec["status"] = CANCELLED
-                    rec["cancelled_at"] = _now()
-
-    def _claim(self, reading_id: str) -> bool:
-        with self._lock:
-            if self._closed:
-                return False
-            rec = self._readings.get(reading_id)
-            if rec is None or rec["status"] != PENDING:
-                return False
-            if reading_id in self._cancelled:
-                return False
-            rec["status"] = RUNNING
-            return True
-
-    def _commit_batch(self, batch: List[dict]) -> None:
-        for item in batch:
-            rid = item["id"]
-            if not self._claim(rid):
-                continue
-            # Simulated per-path write latency.  No lock is held here, so a
-            # cancellation can land while this write is "in flight".
-            delay = self.delay_for(item.get("collector") or "")
-            if delay > 0:
-                time.sleep(delay)
-            with self._lock:
-                rec = self._readings.get(rid)
-                if rec is None:
+            with self._cv:
+                if self._stop:
+                    return
+                self._signal_flushes_locked()
+                entry = self._earliest_due_locked()
+                if entry is None:
+                    self._cv.wait()
                     continue
-                # Last-moment check: a cancellation that arrived during the
-                # delay wins even though this write kept executing.
-                if rid in self._cancelled or rec["status"] == CANCELLED:
+                remaining = entry["due_at"] - _now()
+                if remaining > 0:
+                    # Sleep without holding the lock: a cancel or a new,
+                    # earlier-due submission wakes us and is re-evaluated.
+                    self._cv.wait(timeout=remaining)
                     continue
-                if self._closed or self._conn is None:
-                    continue
+                lane = self._lanes[entry["collector"]]
+                lane.popleft()
                 try:
-                    self._conn.execute(
-                        "INSERT INTO readings "
-                        "(reading_id, collector, value, created_at, committed_at) "
-                        "VALUES (?, ?, ?, ?, ?)",
-                        (rid, rec["collector"], rec["value"],
-                         rec["created_at"], _now()),
-                    )
-                    self._conn.commit()
-                except Exception:
-                    self._conn.rollback()
-                    raise
-                rec["status"] = COMMITTED
-                rec["committed_at"] = _now()
+                    self._commit_one_locked(entry["id"])
+                except Exception as exc:  # a failed commit stays non-committed
+                    print(f"[writer] commit failed: {exc!r}", flush=True)
+                    self._fail_reading_locked(entry["id"])
+
+    def _fail_reading_locked(self, reading_id: str) -> None:
+        """A commit that errored must not leave the reading looking in flight."""
+        rec = self._readings.get(reading_id)
+        if rec and rec["status"] not in FINAL_STATES:
+            rec["status"] = CANCELLED
+            rec["cancelled_at"] = _now()
+
+    def _commit_one_locked(self, reading_id: str) -> None:
+        """INSERT + COMMIT one due reading.  Runs on the writer thread only."""
+        rec = self._readings.get(reading_id)
+        if rec is None:
+            return
+        # Last-moment check: a cancellation that arrived while this write
+        # was waiting out its delay wins even though the write matured.
+        if reading_id in self._cancelled or rec["status"] != PENDING:
+            return
+        if self._closed or self._conn is None:
+            return
+        rec["status"] = RUNNING
+        try:
+            self._conn.execute(
+                "INSERT INTO readings "
+                "(reading_id, collector, value, created_at, committed_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (reading_id, rec["collector"], rec["value"],
+                 rec["created_at"], _now()),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        rec["status"] = COMMITTED
+        rec["committed_at"] = _now()
 
 
 class Collector:
@@ -375,7 +445,10 @@ class Collector:
             }
             self.history[rid] = rec
             self._pending.add(rid)
-        self.worker.submit([{"id": rid, "collector": self.name}])
+            # Submit while still holding the collector lock so the lane
+            # order always matches this path's acceptance order, even if
+            # the acquisition loop and a manual push race each other.
+            self.worker.submit([{"id": rid, "collector": self.name}])
         return _public(rec)
 
     # -- stopping / draining -----------------------------------------------
