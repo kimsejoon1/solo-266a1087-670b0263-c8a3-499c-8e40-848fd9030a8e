@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>UPS 低电量停机演练台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>UPS 低电量停机演练台</h1>
+      <p class="sub">采样入库服务停机演练 · 两路采集 · 单写入进程 · SQLite</p>
+    </div>
+    <div class="status-box">
+      <span id="status-badge" class="badge idle">待命</span>
+      <div id="status-detail" class="status-detail">尚未触发告警</div>
+    </div>
+  </header>
+
+  <main>
+    <section class="panel" id="config-panel">
+      <div class="panel-head">
+        <h2>演练参数</h2>
+        <button id="btn-configure" class="secondary">应用参数</button>
+      </div>
+      <div class="config-grid">
+        <label>断电倒计时（秒）
+          <input id="countdown" type="number" min="1" max="300" step="1" value="{{ default_countdown|int }}">
+        </label>
+        <label>关库预留时长（秒）
+          <input id="reserve" type="number" min="1" max="120" step="1" value="{{ default_reserve|int }}">
+        </label>
+        {% for name in collectors %}
+        <label>{{ labels[name] }}写入延时（毫秒）
+          <input id="delay-{{ name }}" type="number" min="0" max="10000" step="50" value="{{ default_delays[name] }}">
+        </label>
+        {% endfor %}
+      </div>
+      <p class="hint">关库预留必须小于断电倒计时；参数只能在告警前修改。</p>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>停机时间轴</h2>
+        <div class="actions">
+          <button id="btn-alarm" class="danger">触发低电量告警</button>
+          <button id="btn-close" class="primary" disabled>确认关库</button>
+          <button id="btn-reset" class="ghost">重置演练</button>
+        </div>
+      </div>
+      <div class="timeline">
+        <div class="countdown-row">
+          <span id="countdown-label">距离断电</span>
+          <span id="countdown-value" class="mono">--</span>
+        </div>
+        <div class="progress-track"><div id="progress-fill" class="progress-fill"></div></div>
+        <div class="timeline-meta">
+          <span>告警时刻 <b id="alarm-at" class="mono">--</b></span>
+          <span>断电截止 <b id="deadline-at" class="mono">--</b></span>
+          <span>停收请求 <b id="stop-at" class="mono">--</b></span>
+          <span>关库预留 <b id="reserve-at" class="mono">--</b></span>
+          <span>实际关库 <b id="closed-at" class="mono">--</b></span>
+        </div>
+      </div>
+      <div id="close-banner" class="banner hidden"></div>
+    </section>
+
+    <section class="collectors">
+      {% for name in collectors %}
+      <article class="panel collector" id="card-{{ name }}" data-name="{{ name }}">
+        <div class="panel-head">
+          <h2>{{ labels[name] }} <span class="mono path-name">{{ name }}</span></h2>
+          <span class="badge collecting" id="state-{{ name }}">采集中</span>
+        </div>
+        <div class="collector-meta">
+          <span>停收时刻 <b class="mono stop-time">--</b></span>
+          <span>排空确认 <b class="mono drain-time">--</b></span>
+          <span>写入延时 <b class="mono delay-time">--</b></span>
+        </div>
+        <div class="collector-actions">
+          <button class="stop-btn danger" data-name="{{ name }}">停收该路</button>
+          <div class="push-box">
+            <input class="push-value" type="number" step="0.1" value="25.0" aria-label="试送读数">
+            <button class="push-btn secondary" data-name="{{ name }}">试送读数</button>
+          </div>
+          <button class="cancel-btn ghost" data-name="{{ name }}">取消在途写入</button>
+        </div>
+        <div class="id-groups">
+          <div class="id-group">
+            <h3>已落库 <span class="count committed-count">0</span></h3>
+            <div class="id-list committed-list mono empty">暂无</div>
+          </div>
+          <div class="id-group">
+            <h3>需补传 <span class="count resend-count">0</span></h3>
+            <div class="id-list resend-list mono empty">暂无</div>
+          </div>
+          <div class="id-group small">
+            <h3>在途写入 <span class="count inflight-count">0</span></h3>
+            <div class="id-list inflight-list mono empty">暂无</div>
+          </div>
+          <div class="id-group small">
+            <h3>已取消 <span class="count cancelled-count">0</span></h3>
+            <div class="id-list cancelled-list mono empty">暂无</div>
+          </div>
+        </div>
+      </article>
+      {% endfor %}
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>运行日志</h2>
+        <span id="sqlite-count" class="mono muted">SQLite 已落库 0 条</span>
+      </div>
+      <div id="log" class="log mono"></div>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

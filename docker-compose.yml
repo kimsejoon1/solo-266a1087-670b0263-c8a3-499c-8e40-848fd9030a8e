@@ -1,0 +1,21 @@
+services:
+  drill:
+    build: .
+    image: ups-drill:latest
+    ports:
+      - "8080:8080"
+    environment:
+      DATA_DIR: /app/data
+      PORT: "8080"
+    volumes:
+      - drill-data:/app/data
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/state', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    restart: unless-stopped
+
+volumes:
+  drill-data:
